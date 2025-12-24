@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<odoo>
+    <!-- Inherit employee form view to add Export to Service button -->
+    <record id="view_employee_form_inherit_export_service" model="ir.ui.view">
+        <field name="name">hr.employee.form.export.service</field>
+        <field name="model">hr.employee</field>
+        <field name="inherit_id" ref="hr.view_employee_form"/>
+        <field name="arch" type="xml">
+            <!-- Add button in button box -->
+            <xpath expr="//div[@name='button_box']" position="inside">
+                <button name="export_to_service" 
+                        type="object" 
+                        class="oe_stat_button" 
+                        icon="fa-cloud-upload"
+                        string="Export to Service"
+                        invisible="service_synced == True"/>
+                <button name="export_to_service" 
+                        type="object" 
+                        class="oe_stat_button" 
+                        icon="fa-refresh"
+                        string="Re-sync to Service"
+                        invisible="service_synced == False"/>
+            </xpath>
+            
+            <!-- Add service sync status fields in a notebook page -->
+            <xpath expr="//notebook" position="inside">
+                <page string="Service Integration" name="service_integration">
+                    <group string="Sync Status">
+                        <field name="service_synced" readonly="1"/>
+                        <field name="service_sync_date" readonly="1"/>
+                        <field name="service_employee_id" readonly="1"/>
+                    </group>
+                </page>
+            </xpath>
+        </field>
+    </record>
+    
+    <!-- Inherit employee tree view to show sync status -->
+    <record id="view_employee_tree_inherit_export_service" model="ir.ui.view">
+        <field name="name">hr.employee.tree.export.service</field>
+        <field name="model">hr.employee</field>
+        <field name="inherit_id" ref="hr.view_employee_tree"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='work_phone']" position="after">
+                <field name="service_synced" optional="hide"/>
+            </xpath>
+        </field>
+    </record>
+    
+</odoo>
+
