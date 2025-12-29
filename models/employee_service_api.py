@@ -1,172 +1,310 @@
 # -*- coding: utf-8 -*-
+import json
+import logging
+from datetime import datetime, timezone, timedelta
+from typing import Any, Dict, Optional, Tuple
 
 import requests
-import logging
-from odoo.exceptions import UserError
-from odoo import _
 
 _logger = logging.getLogger(__name__)
 
 
-def _get_service_config(env):
+class SiriusEmployeeAPIClient:
     """
-    Get employee service API configuration from system parameters
+    Gateway API client:
+      - Login: POST /v1/login
+      - Employee create: POST /v1/employee
+      - Employee update: PUT /v1/employee/{id}
     """
-    config = env['ir.config_parameter'].sudo()
-    
-    base_url = config.get_param('employee.srv.api.base_url', 'https://webui-srv.bnayax.com')
-    franchisee_id = config.get_param('employee.srv.api.franchisee_id', '0')
-    location_id = config.get_param('employee.srv.api.location_id', '0')
-    language = config.get_param('employee.srv.api.language', 'en-us')
-    api_email = config.get_param('employee.srv.api.email', 'youssef@aione.biz')
-    api_password = config.get_param('employee.srv.api.password', 'Ai1@2025')
-    
-    if not base_url:
-        raise UserError(_("Employee Service API base URL is not configured. Please set 'employee.srv.api.base_url' in System Parameters."))
-    
-    return {
-        'base_url': base_url.rstrip('/'),  # Remove trailing slash
-        'franchisee_id': int(franchisee_id) if franchisee_id.isdigit() else 0,
-        'location_id': int(location_id) if location_id.isdigit() else 0,
-        'language': language or 'en-us',
-        'api_email': api_email,
-        'api_password': api_password,
-    }
 
+    def __init__(
+        self,
+        gateway_url: str,
+        login: str,
+        password: str,
+        customer_number: str,
+        language: str = "en",
+        token_validity_seconds: int = 0,
+    ):
+        # Clean up gateway URL - remove trailing slashes and invisible characters
+        self.GATEWAY_URL = (gateway_url or "").strip().rstrip("/").strip()
+        self.login = (login or "").strip()
+        self.password = password or ""
+        self.customer_number = str(customer_number or "").strip()
+        self.language = language or "en"
+        self.token_validity_seconds = int(token_validity_seconds or 0)
 
-def employee_service_api_call(env, method, endpoint, json_data=None, params=None, headers=None):
-    """
-    Make API call to employee service
-    
-    Args:
-        env: Odoo environment
-        method: HTTP method (GET, POST, PUT, DELETE)
-        endpoint: API endpoint (e.g., '/api/employee')
-        json_data: JSON data for request body
-        params: Query parameters
-        headers: Additional headers (optional)
-    
-    Returns:
-        Response data as dict or list
-    """
-    try:
-        # Get configuration
-        config = _get_service_config(env)
+        self.session = requests.Session()
+        self.access_token: Optional[str] = None
+        self.refresh_token: Optional[str] = None
+        self.token_expires_at: Optional[datetime] = None
+
+        _logger.info("🔧 Initializing SiriusEmployeeAPIClient")
+        _logger.info("   Gateway: [%s]", self.GATEWAY_URL)
+        _logger.info("   Login: %s", self.login)
+        _logger.info("   Customer-Number: %s", self.customer_number)
+
+    # -------------------------
+    # Headers
+    # -------------------------
+    def _login_headers(self) -> Dict[str, str]:
+        # Get local datetime with timezone offset
+        now_local = datetime.now()
         
-        # Build URL
-        url = f"{config['base_url']}{endpoint}"
-        
-        # Default headers
-        default_headers = {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json',  # Try standard JSON first, can be changed to 'application/vnd.employee-upitec.v1.0+json' if needed
-        }
-        
-        # Add required headers from config
-        if 'FranchiseeId' not in (headers or {}):
-            default_headers['FranchiseeId'] = str(config.get('franchisee_id', 0))
-        if 'Language' not in (headers or {}):
-            default_headers['Language'] = config.get('language', 'en-us')
-        
-        # Merge with custom headers if provided
-        if headers:
-            default_headers.update(headers)
-        
-        # Add locationId to params if not provided
-        if params is None:
-            params = {}
-        if 'locationId' not in params and config.get('location_id'):
-            params['locationId'] = config.get('location_id')
-        
-        # Add authentication (Basic Auth)
-        auth = None
-        if config.get('api_email') and config.get('api_password'):
-            from requests.auth import HTTPBasicAuth
-            auth = HTTPBasicAuth(config['api_email'], config['api_password'])
-        
-        # Log request details
-        _logger.info(f"🌐 Making API call: {method.upper()} {url}")
-        _logger.info(f"📋 Headers: {default_headers}")
-        _logger.info(f"📋 Params: {params}")
-        _logger.info(f"🔐 Auth: {'Yes' if auth else 'No'}")
-        if json_data:
-            import json
-            _logger.info(f"📤 Request data: {json.dumps(json_data, indent=2, ensure_ascii=False)}")
-        
-        # Make request
-        response = requests.request(
-            method=method.upper(),
-            url=url,
-            headers=default_headers,
-            json=json_data,
-            params=params,
-            auth=auth,
-            timeout=30,
-            allow_redirects=False  # Don't follow redirects automatically
-        )
-        
-        # Log response
-        _logger.info(f"Response status: {response.status_code}")
-        _logger.info(f"Response headers: {dict(response.headers)}")
-        
-        # Log full response for debugging
+        # Try to get timezone offset
         try:
-            response_text = response.text
-            _logger.info(f"Response body (text): {response_text[:500]}")  # First 500 chars
-            if response_text:
-                try:
-                    response_json = response.json()
-                    _logger.info(f"Response body (JSON): {response_json}")
-                except:
-                    pass
+            # This will give us something like "+02:00" or "-05:00"
+            utc_offset = datetime.now().astimezone().strftime('%z')
+            # Format: +0200 -> +02:00
+            if len(utc_offset) == 5:
+                utc_offset = utc_offset[:3] + ':' + utc_offset[3:]
         except:
-            pass
+            utc_offset = "+00:00"
         
-        # Handle errors
-        if response.status_code >= 400:
-            error_msg = f"API Error {response.status_code}"
-            try:
-                error_data = response.json()
-                error_msg = error_data.get('message', error_data.get('error', error_msg))
-            except:
-                error_msg = response.text or error_msg
-            
-            _logger.error(f"❌ API Error {response.status_code}: {error_msg}")
-            _logger.error(f"❌ Request URL: {url}")
-            _logger.error(f"❌ Request Method: {method.upper()}")
-            _logger.error(f"❌ Response Headers: {dict(response.headers)}")
-            
-            # Special handling for 405 Method Not Allowed
-            if response.status_code == 405:
-                _logger.error("❌ 405 Method Not Allowed - Check if endpoint and method are correct")
-                raise UserError(_("Method Not Allowed (405). Please check:\n1. API endpoint is correct\n2. HTTP method is correct\n3. Service is accessible\n\nURL: %s\nMethod: %s") % (url, method.upper()))
-            
-            raise UserError(_("Employee Service API Error (%s): %s") % (response.status_code, error_msg))
+        # Format the datetime with timezone
+        datetime_with_tz = now_local.strftime("%Y-%m-%dT%H:%M:%S") + utc_offset
         
-        # Parse response
-        if response.status_code == 204 or not response.content:
-            return True
-        
-        try:
-            response_data = response.json()
-            # Service returns data in format: {"data": {...}, "status": "OK", "errors": []}
-            # Extract data if present, otherwise return full response
-            if isinstance(response_data, dict) and 'data' in response_data:
-                return response_data['data']  # Return the data object
-            return response_data
-        except ValueError:
-            # Response is not JSON
-            return response.text
-            
-    except requests.exceptions.Timeout:
-        _logger.error("Request timeout")
-        raise UserError(_("Request to Employee Service timed out. Please try again."))
-    except requests.exceptions.ConnectionError:
-        _logger.error("Connection error")
-        raise UserError(_("Could not connect to Employee Service. Please check the URL and network connection."))
-    except UserError:
-        raise
-    except Exception as e:
-        _logger.error(f"Unexpected error in API call: {e}", exc_info=True)
-        raise UserError(_("Unexpected error communicating with Employee Service: %s") % str(e))
+        return {
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "*/*",
+            "Language": self.language,
+            "FranchiseeId": str(self.customer_number),
+            "Client-Date-Time": datetime_with_tz,  # Some APIs need this in headers too
+        }
 
+    def _auth_headers(self) -> Dict[str, str]:
+        headers = {
+            "Authorization": f"Bearer {self.access_token}",
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "*/*",
+            "Language": self.language,
+            "FranchiseeId": str(self.customer_number),
+        }
+        if self.token_validity_seconds and self.token_validity_seconds > 0:
+            headers["TOKEN_VALIDITY_SECONDS"] = str(self.token_validity_seconds)
+        return headers
+
+    # -------------------------
+    # Auth helpers
+    # -------------------------
+    def _is_token_valid(self) -> bool:
+        if not self.access_token:
+            return False
+        if not self.token_expires_at:
+            return True
+        return datetime.now(timezone.utc) < self.token_expires_at
+
+    def authenticate(self) -> Tuple[bool, Optional[str]]:
+        """
+        POST /v1/login
+        
+        The API is expecting userOffsetDate with timezone information.
+        Based on the error, it seems the API needs the full timezone offset.
+        """
+        try:
+            base_url = self.GATEWAY_URL
+            url = f"{base_url}/v1/login"
+
+            # Get local datetime with timezone
+            now_local = datetime.now()
+            
+            # Calculate UTC offset
+            try:
+                # Get timezone offset in format +02:00 or -05:00
+                utc_offset = datetime.now().astimezone().strftime('%z')
+                # Format: +0200 -> +02:00
+                if len(utc_offset) == 5:
+                    utc_offset = utc_offset[:3] + ':' + utc_offset[3:]
+            except:
+                utc_offset = "+00:00"
+            
+            # Format datetime with timezone: "2025-12-29T08:37:17+02:00"
+            user_offset_date = now_local.strftime("%Y-%m-%dT%H:%M:%S") + utc_offset
+
+            # Build payload
+            payload = {
+                "login": self.login,
+                "password": self.password,
+                "userOffsetDate": user_offset_date,
+            }
+
+            _logger.info("🔐 Authenticating (employee client)...")
+            _logger.info("   POST %s", url)
+            _logger.info("   Headers: %s", self._login_headers())
+            _logger.info("   Payload: %s", json.dumps(payload, ensure_ascii=False, indent=2))
+
+            r = self.session.post(url, json=payload, headers=self._login_headers(), timeout=20)
+
+            _logger.info("   Status: %s", r.status_code)
+            _logger.info("   Response: %s", (r.text or "")[:800])
+
+            # Log response headers on error
+            if r.status_code not in (200, 201):
+                _logger.error("   Response Headers: %s", dict(r.headers))
+
+            # Even if status is 200, check the response body for errors
+            if r.text:
+                data = r.json()
+                
+                # Check if response indicates failure
+                if isinstance(data, dict) and data.get("status") == "Failed":
+                    errors = data.get("errors", [])
+                    if errors and isinstance(errors, list) and len(errors) > 0:
+                        error_msg = errors[0].get("message", "Unknown error")
+                        _logger.error("   API returned Failed status: %s", error_msg)
+                        return False, f"Login failed: {error_msg}"
+            
+            if r.status_code not in (200, 201):
+                return False, f"Login failed HTTP {r.status_code}: {(r.text or '')[:800]}"
+
+            data = r.json() if r.text else {}
+            
+            # Parse response - handle nested data structure
+            d = data.get("data") if isinstance(data, dict) else None
+            container = d if isinstance(d, dict) else data
+
+            self.access_token = container.get("accessToken") or container.get("access_token")
+            self.refresh_token = container.get("refreshToken") or container.get("refresh_token")
+            expires_in = container.get("expiresIn") or container.get("expires_in")
+
+            if expires_in:
+                try:
+                    expires_in_int = int(expires_in)
+                    self.token_expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in_int)
+                    _logger.info("   Token expires in %s seconds", expires_in_int)
+                except Exception as e:
+                    _logger.warning("   Could not parse expiresIn: %s", e)
+                    self.token_expires_at = None
+            else:
+                self.token_expires_at = None
+
+            ok = bool(self.access_token)
+            _logger.info("   ✅ Auth token received: %s", "YES" if ok else "NO")
+            
+            if ok:
+                _logger.info("   Token preview: %s...", self.access_token[:20] if self.access_token else "None")
+            else:
+                _logger.error("   Full response data: %s", json.dumps(data, indent=2))
+            
+            return ok, None if ok else f"No accessToken in response: {(r.text or '')[:800]}"
+
+        except Exception as e:
+            _logger.error("❌ Authenticate exception: %s", e, exc_info=True)
+            return False, str(e)
+
+    def refresh_access_token(self) -> bool:
+        """
+        If your gateway supports refresh endpoint (not always documented).
+        If you don't have it, we fallback to authenticate().
+        """
+        return False
+
+    def _ensure_token(self) -> Tuple[bool, Optional[str]]:
+        if self._is_token_valid():
+            return True, None
+        if self.refresh_access_token():
+            return True, None
+        ok, err = self.authenticate()
+        return ok, err
+
+    # -------------------------
+    # Response helpers
+    # -------------------------
+    def _is_ok(self, data: Any) -> Tuple[bool, Optional[str]]:
+        """
+        Many APIs return:
+          { "success": true, "data": {...} }
+          or { "status": "OK" }
+          or { "error": "...", "message": "..." }
+        We'll be flexible.
+        """
+        if not isinstance(data, dict):
+            return True, None
+
+        if data.get("success") is True:
+            return True, None
+        if str(data.get("status", "")).upper() in ("OK", "SUCCESS"):
+            return True, None
+        if "error" in data and data.get("error"):
+            return False, str(data.get("error"))
+        if "errors" in data and isinstance(data.get("errors"), list) and len(data.get("errors", [])) > 0:
+            # Handle errors array format
+            first_error = data["errors"][0]
+            if isinstance(first_error, dict):
+                return False, first_error.get("message", str(first_error))
+        if "message" in data and isinstance(data.get("message"), str) and data.get("message"):
+            if data.get("success") is False or data.get("status") == "Failed":
+                return False, data.get("message")
+        return True, None
+
+    # -------------------------
+    # Employee API
+    # -------------------------
+    def send_employee(
+        self,
+        employee_payload: Dict[str, Any],
+        service_employee_id: Optional[str] = None,
+    ) -> Tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
+        """
+        Create/Update employee
+        POST /v1/employee
+        PUT  /v1/employee/{id}
+        """
+        try:
+            ok_token, token_err = self._ensure_token()
+            if not ok_token:
+                return False, None, token_err or "Failed to authenticate"
+
+            base_url = self.GATEWAY_URL
+            if service_employee_id:
+                url = f"{base_url}/v1/employee/{service_employee_id}"
+                method = "PUT"
+            else:
+                url = f"{base_url}/v1/employee"
+                method = "POST"
+
+            headers = self._auth_headers()
+
+            _logger.info("📤 Employee export via gateway")
+            _logger.info("   %s %s", method, url)
+            _logger.debug("   Headers: %s", headers)
+            _logger.info("   Payload: %s", json.dumps(employee_payload, indent=2, ensure_ascii=False))
+
+            r = self.session.request(method, url, json=employee_payload, headers=headers, timeout=30)
+
+            _logger.info("   Response status: %s", r.status_code)
+            _logger.info("   Response text: %s", (r.text or "")[:2000])
+
+            # If server error, show everything
+            if r.status_code >= 500:
+                _logger.error("❌ SERVER ERROR %s", r.status_code)
+                _logger.error("   Full headers: %s", headers)
+                _logger.error("   Full payload: %s", json.dumps(employee_payload, indent=2, ensure_ascii=False))
+                _logger.error("   Full response: %s", r.text)
+                return False, None, f"Server error {r.status_code}: {(r.text or '')[:400]}"
+
+            # Handle Unauthorized -> retry once
+            if r.status_code == 401:
+                _logger.warning("⚠️ Unauthorized, retrying after re-auth...")
+                ok_auth, auth_err = self.authenticate()
+                if ok_auth:
+                    headers = self._auth_headers()
+                    r2 = self.session.request(method, url, json=employee_payload, headers=headers, timeout=30)
+                    data2 = r2.json() if r2.text else {}
+                    ok2, err2 = self._is_ok(data2)
+                    if ok2 and r2.status_code in (200, 201):
+                        return True, (data2.get("data") or data2), None
+                    return False, None, err2 or f"HTTP {r2.status_code}: {(r2.text or '')[:400]}"
+                return False, None, auth_err or "Unauthorized (401)"
+
+            data = r.json() if r.text else {}
+            ok, err = self._is_ok(data)
+
+            if ok and r.status_code in (200, 201):
+                return True, (data.get("data") or data), None
+
+            return False, None, err or f"HTTP {r.status_code}: {(r.text or '')[:400]}"
+
+        except Exception as e:
+            _logger.error("❌ Exception in send_employee: %s", e, exc_info=True)
+            return False, None, str(e)

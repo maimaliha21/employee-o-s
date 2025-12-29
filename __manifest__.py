@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 {
     'name': 'Employee Service Integration',
-    'version': '18.0.1.0.0',
+    'version': '18.0.1.0.1',
     'category': 'Human Resources',
     'summary': 'Integration with Employee Service API',
     'description': """
@@ -42,6 +42,7 @@ Mapping:
     ],
     'data': [
         'security/ir.model.access.csv',
+        'views/res_config_settings_views.xml',
         'views/hr_employee_views.xml',
     ],
     'installable': True,

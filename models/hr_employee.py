@@ -1,274 +1,278 @@
 # -*- coding: utf-8 -*-
-
-from odoo import models, fields, api
-from odoo.exceptions import UserError
-from odoo import _
 import logging
+from typing import Any, Dict, Optional
 
-from .employee_service_api import employee_service_api_call
+from odoo import fields, models, _
+from odoo.exceptions import UserError
+
+from .employee_service_api import SiriusEmployeeAPIClient
 
 _logger = logging.getLogger(__name__)
 
 
-class HrEmployee(models.Model):
-    _inherit = 'hr.employee'
+class HREmployee(models.Model):
+    _inherit = "hr.employee"
 
-    service_employee_id = fields.Char(
-        string='Service Employee ID',
-        help='Employee ID in the external service',
-        readonly=True
-    )
-    service_synced = fields.Boolean(
-        string='Synced with Service',
-        default=False,
-        readonly=True,
-        help='Indicates if this employee has been synced with the external service'
-    )
-    service_sync_date = fields.Datetime(
-        string='Last Sync Date',
-        readonly=True,
-        help='Date and time of last successful sync with service'
+    service_synced = fields.Boolean(string="Service Synced", default=False, readonly=True, copy=False)
+    service_sync_date = fields.Datetime(string="Service Sync Date", readonly=True, copy=False)
+    service_employee_id = fields.Char(string="Service Employee ID", readonly=True, copy=False)
+
+    # optional flags
+    is_contractor = fields.Boolean(string="Contractor", default=False)
+    is_frozen = fields.Boolean(string="Frozen", default=False)
+
+    access_level = fields.Selection(
+        selection=[
+            ('level_1', 'Level 1'),
+            ('level_2', 'Level 2'),
+            ('level_3', 'Level 3'),
+            ('level_4', 'Level 4'),
+            ('level_5', 'Level 5'),
+            ('level_6', 'Level 6'),
+            ('level_7', 'Level 7'),
+            ('level_8', 'Level 8'),
+            ('level_9', 'Level 9'),
+        ],
+        string="Access Level",
+        default='level_1',
     )
 
-    def _map_employee_to_service_format(self):
-        """
-        Map Odoo employee data to Sirius Service API format
-        Mapping based on: Sirius DAddEmployeeRequest format
-        """
+    def _get_sirius_employee_client(self) -> SiriusEmployeeAPIClient:
+        ICP = self.env["ir.config_parameter"].sudo()
+
+        gateway_url = ICP.get_param(
+            "employee_srv_integration.sirius_gateway_url",
+            "https://webui-srv.bnayax.com",
+        )
+        login = ICP.get_param("employee_srv_integration.sirius_login", "")
+        password = ICP.get_param("employee_srv_integration.sirius_password", "")
+        customer_number = ICP.get_param("employee_srv_integration.sirius_customer_number", "")
+        language = ICP.get_param("employee_srv_integration.sirius_language", "en")
+        token_validity_seconds = int(ICP.get_param("employee_srv_integration.sirius_token_validity_seconds", "0") or 0)
+
+        if not login or not password or not customer_number:
+            raise UserError(_("Missing Sirius/Gateway configuration. Please fill settings first."))
+
+        return SiriusEmployeeAPIClient(
+            gateway_url=gateway_url,
+            login=login,
+            password=password,
+            customer_number=str(customer_number),
+            language=language,
+            token_validity_seconds=token_validity_seconds,
+        )
+
+    def _get_numbering_id(self) -> Optional[int]:
+        """Get the numbering series ID from settings, or None if not configured."""
+        ICP = self.env["ir.config_parameter"].sudo()
+        numbering_id = ICP.get_param("employee_srv_integration.sirius_numbering_id", "1")
+        try:
+            numbering_id_int = int(numbering_id or "0")
+            return numbering_id_int if numbering_id_int > 0 else None
+        except (ValueError, TypeError):
+            return None
+
+    def _map_employee_to_sirius_format(self, minimal: bool = False) -> Dict[str, Any]:
         self.ensure_one()
-        
-        # Split name into firstName and lastName
-        name_parts = (self.name or '').strip().split(' ', 1)
-        firstName = name_parts[0] if name_parts else ''
-        lastName = name_parts[1] if len(name_parts) > 1 else ''
-        
-        # Get employee code/number (from barcode or pin)
+
+        # Parse name into firstName and lastName
+        name_parts = (self.name or "").strip().split(" ", 1)
+        first_name = name_parts[0] if name_parts and name_parts[0] else "Employee"
+        last_name = name_parts[1] if len(name_parts) > 1 and name_parts[1] else "Name"
+        print_name = first_name  # printName defaults to firstName
+
+        # Code - primary identifier (barcode or pin)
         employee_code = None
-        if hasattr(self, 'barcode') and self.barcode:
-            employee_code = self.barcode
-        elif hasattr(self, 'pin') and self.pin:
-            employee_code = self.pin
-        
-        # Get password (from pin for Kiosk) - must be integer
-        password = None
-        if hasattr(self, 'pin') and self.pin:
-            try:
-                password = int(self.pin)
-            except (ValueError, TypeError):
-                # If pin is not numeric, try to convert or use default
-                password = 0
-        
-        # Get phone (from mobile_phone)
-        phone = self.mobile_phone or self.work_phone or ''
-        
-        # Get job_id for accessLevel/roleId
-        job_id = None
-        job_name = None
-        if self.job_id:
-            job_id = self.job_id.id
-            job_name = self.job_id.name
-        
-        # Get user_id for webUserId
-        web_user_id = None
-        if self.user_id:
-            web_user_id = self.user_id.id
-        
-        # Get language (from user's lang preference)
-        language_id = None
-        if self.user_id and hasattr(self.user_id, 'lang'):
-            lang_code = self.user_id.lang or 'en_US'
-            # Map common language codes to IDs if needed
-            # This might need adjustment based on your service's language mapping
-            language_id = lang_code
-        
-        # Convert employee_code to number if it's numeric
+        if self.barcode:
+            employee_code = str(self.barcode).strip()
+        elif hasattr(self, "pin") and self.pin:
+            employee_code = str(self.pin).strip()
+
+        # Determine if this is a new employee (create) or update
+        is_new_employee = not bool(self.service_employee_id)
+
+        # Number - only include for updates, let Sirius generate for new employees
+        # For new employees, we don't send number field so Sirius can auto-generate it
         employee_number = None
-        if employee_code:
+        if not is_new_employee:
+            # For updates, try to get number from barcode or use ID as fallback
+            if self.barcode:
+                try:
+                    candidate = int(str(self.barcode).strip())
+                    if candidate > 0:
+                        employee_number = candidate
+                except Exception:
+                    pass
+            if not employee_number:
+                employee_number = int(self.id)
+
+        # Password - use pin if available, otherwise generate from employee ID
+        password = str(int(self.id))
+        if hasattr(self, "pin") and self.pin:
+            password = str(self.pin).strip()
+
+        # Phone
+        phone = ""
+        if self.mobile_phone:
+            phone = str(self.mobile_phone).strip()
+        elif self.work_phone:
+            phone = str(self.work_phone).strip()
+
+        # Access level - map from access_level field (1-9), not job_id
+        access_level = None
+        if self.access_level:
+            # Extract number from 'level_X' format
             try:
-                employee_number = int(employee_code)
-            except (ValueError, TypeError):
-                # If not numeric, keep as string in code field
+                access_level = int(self.access_level.split('_')[1])
+            except:
+                access_level = None
+
+        # ID for updates (if already synced)
+        sirius_id = None
+        if self.service_employee_id:
+            try:
+                sirius_id = int(self.service_employee_id)
+            except:
                 pass
-        
-        # Build cards array from barcode
-        cards = []
-        if hasattr(self, 'barcode') and self.barcode:
-            cards = [self.barcode]
-        
-        # Build employee data according to Sirius API format
-        employee_data = {
-            'firstName': firstName,
-            'lastName': lastName,
-            'printName': self.name or '',  # Full name for print
-            'phone': phone or '',
-            'password': password if password is not None else 0,  # Must be integer
-            'number': employee_number if employee_number is not None else 0,  # Must be integer, 0 if not provided
-            'isContractor': False,
-            'isFrozen': False,
-            'dutyFreeZone': False,
-            'isValidateNumber': True,
-            'officeWorker': False,
-            'cards': cards,  # Array of card strings
-            'udf': [],  # User defined fields
-            # Access level location DTO (correct structure according to API)
-            'accessLevelLocationDto': {
-                'baskets': [
+
+        # Get numbering ID from settings
+        numbering_id = self._get_numbering_id()
+
+        # Build payload matching exact structure from correct payload
+        payload: Dict[str, Any] = {
+            "id": sirius_id,
+            "code": employee_code,
+            "firstName": first_name,
+            "lastName": last_name,
+            "printName": print_name,
+            "password": password,
+            "phone": phone,
+            "accessLevel": access_level,
+            "additionalNumber": None,
+            "beginningDate": None,
+            "creationDate": None,
+            "dutyFreeZone": False,
+            "endDate": None,
+            "guid": "",
+            "isContractor": bool(self.is_contractor) if hasattr(self, "is_contractor") else False,
+            "isDeleted": False,
+            "isFrozen": bool(self.is_frozen) if hasattr(self, "is_frozen") else False,
+            "isValidateNumber": True,
+            "officeWorker": False,
+            "passport": None,
+            "remark": None,
+            "updateDate": None,
+            "webUserId": None,
+            "udf": [],
+            # Required basket structures with action
+            "accessLevelLocationDto": {
+                "action": "Update",
+                "baskets": [
                     {
-                        'name': 'Basket 1',
-                        'positive': True,
-                        'content': [
+                        "name": "Basket 1",
+                        "positive": True,
+                        "content": [
                             {
-                                'accessLevel': job_id if job_id else 0,
-                                'dateFrom': None,
-                                'dateTo': None,
-                                'locationCriteriaTypeId': 0,
-                                'subTypeId': 0,
-                                'valueId': 0
+                                "accessLevel": access_level if access_level else 3,
+                                "dateFrom": None,
+                                "dateTo": None,
+                                "locationCriteriaTypeId": 5,
+                                "subTypeId": None,
+                                "valueId": 2259  # Default value from example payload
                             }
                         ]
                     }
                 ]
             },
-            # Seller location DTO (correct structure according to API)
-            'sellerLocationDto': {
-                'baskets': [
+            "sellerLocationDto": {
+                "action": "Update",
+                "baskets": [
                     {
-                        'name': 'Basket 1',
-                        'positive': True,
-                        'content': [
+                        "name": "Basket 1",
+                        "positive": True,
+                        "content": [
                             {
-                                'dateFrom': None,
-                                'dateTo': None,
-                                'locationCriteriaTypeId': 0,
-                                'subTypeId': 0,
-                                'valueId': 0
+                                "dateFrom": None,
+                                "dateTo": None,
+                                "locationCriteriaTypeId": 4,
+                                "subTypeId": None,
+                                "valueId": 2134  # Default value from example payload
                             }
                         ]
                     }
                 ]
             }
         }
-        
-        # Add optional fields
-        if web_user_id:
-            employee_data['webUserId'] = web_user_id
-        
-        # Optional fields that can be None
-        employee_data['remark'] = None
-        employee_data['passport'] = None
-        employee_data['additionalNumber'] = None
-        employee_data['beginningDate'] = None
-        employee_data['endDate'] = None
-        employee_data['numberingId'] = None
-        employee_data['managerId'] = None
-        employee_data['franchiseeId'] = None
-        
-        return employee_data
+
+        # Handle number and numberingId based on create vs update
+        # API requires: one of `number` or `numberingId` should be not null
+        if is_new_employee:
+            # For new employees: use numberingId to auto-generate number, omit number field
+            if numbering_id:
+                payload["numberingId"] = numbering_id
+            # If numberingId is not configured, we still need to provide something
+            # The API will complain if both are null, so we'll set a default
+            else:
+                payload["numberingId"] = 1  # Fallback default
+            # Don't include number field - let Sirius generate it
+        else:
+            # For updates: include number if available
+            if employee_number:
+                payload["number"] = employee_number
+            # For updates, numberingId is typically not needed, but include it if configured
+            if numbering_id:
+                payload["numberingId"] = numbering_id
+
+        return payload
 
     def export_to_service(self):
-        """
-        Export employee to external service
-        """
-        self.ensure_one()
-        
-        try:
-            # Map employee data
-            employee_data = self._map_employee_to_service_format()
-            _logger.info(f"📤 Exporting employee {self.id} ({self.name}) to service")
-            _logger.info(f"📤 Employee data to send: {employee_data}")
-            import json
-            _logger.info(f"📤 Employee data (JSON): {json.dumps(employee_data, indent=2, ensure_ascii=False)}")
-            
-            # Check if employee already exists in service
-            if self.service_employee_id:
-                # Update existing employee
-                _logger.info(f"Updating employee {self.id} ({self.name}) in service with ID {self.service_employee_id}")
-                # Set the id in the data for update
-                employee_data['id'] = int(self.service_employee_id) if self.service_employee_id.isdigit() else None
-                response = employee_service_api_call(
-                    self.env,
-                    method='PUT',
-                    endpoint=f'/v1/employee/{self.service_employee_id}',  # Using /v1/employee endpoint
-                    json_data=employee_data
-                )
-                _logger.info(f"Update response: {response}")
+        for employee in self:
+            client = employee._get_sirius_employee_client()
+            payload = employee._map_employee_to_sirius_format(minimal=False)
+
+            is_new = not bool(employee.service_employee_id)
+            _logger.info("🚀 Sending employee '%s' to Sirius via API Gateway...", employee.name)
+            if is_new:
+                _logger.info("   📝 New employee - number will be auto-generated by Sirius")
             else:
-                # Create new employee
-                _logger.info(f"Creating new employee {self.id} ({self.name}) in service")
-                response = employee_service_api_call(
-                    self.env,
-                    method='POST',
-                    endpoint='/v1/employee',  # Using /v1/employee endpoint
-                    json_data=employee_data
-                )
-                _logger.info(f"Create response type: {type(response)}")
-                _logger.info(f"Create response: {response}")
-                
-                # Store the service employee ID if returned
-                # Service returns: {"data": {"id": 123, ...}, "status": "OK"}
-                if response:
-                    if isinstance(response, dict):
-                        # Response is already the data object (extracted in api_call)
-                        service_id = response.get('id')
-                        if service_id:
-                            self.service_employee_id = str(service_id)
-                            _logger.info(f"✅ Stored service employee ID: {self.service_employee_id}")
-                        else:
-                            _logger.warning(f"⚠️ Response received but no ID found. Response keys: {list(response.keys()) if isinstance(response, dict) else 'N/A'}")
-                    elif isinstance(response, bool) and response:
-                        _logger.info("✅ Service returned True (success) but no ID")
-                    else:
-                        _logger.warning(f"⚠️ Unexpected response type: {type(response)}, value: {response}")
-            
-            # Update sync status
-            self.write({
-                'service_synced': True,
-                'service_sync_date': fields.Datetime.now(),
+                _logger.info("   🔄 Updating existing employee (ID: %s)", employee.service_employee_id)
+
+            ok, data, err = client.send_employee(payload, service_employee_id=employee.service_employee_id or None)
+
+            if not ok:
+                raise UserError(_("Export failed for %s:\n%s") % (employee.name, err or "Unknown error"))
+
+            # try to detect service id
+            service_id: Optional[str] = None
+            if isinstance(data, dict):
+                service_id = data.get("id") or data.get("employeeId") or data.get("serviceEmployeeId")
+
+            employee.sudo().write({
+                "service_synced": True,
+                "service_sync_date": fields.Datetime.now(),
+                "service_employee_id": str(service_id) if service_id else employee.service_employee_id,
             })
-            
-            return {
-                'type': 'ir.actions.client',
-                'tag': 'display_notification',
-                'params': {
-                    'message': _('Employee successfully exported to service'),
-                    'type': 'success',
-                    'sticky': False,
-                }
-            }
-            
-        except UserError as e:
-            _logger.error(f"UserError exporting employee {self.id} to service: {e}")
-            raise e
-        except Exception as e:
-            _logger.error(f"Error exporting employee {self.id} to service: {e}", exc_info=True)
-            raise UserError(_('Error exporting employee to service: %s') % str(e))
 
-    def action_export_to_sirius(self):
-        """
-        Alias for export_to_service - for compatibility with existing buttons
-        """
-        return self.export_to_service()
+        return True
 
-    def sync_attendance_to_service(self, attendance_record):
+    def action_test_minimal_export(self):
         """
-        Sync attendance record to service
+        Test with payload matching exact Sirius UI structure
         """
-        try:
-            attendance_data = {
-                'employee_id': self.service_employee_id or self.id,
-                'check_in': attendance_record.check_in.isoformat() if attendance_record.check_in else None,
-                'check_out': attendance_record.check_out.isoformat() if attendance_record.check_out else None,
-            }
+        for employee in self:
+            client = employee._get_sirius_employee_client()
             
-            response = employee_service_api_call(
-                self.env,
-                method='POST',
-                endpoint='/api/employee/attendance/details',
-                json_data=attendance_data
-            )
-            
-            return response
-        except Exception as e:
-            _logger.error(f"Error syncing attendance for employee {self.id}: {e}", exc_info=True)
-            raise
+            # Use the standard mapping which now matches Sirius UI
+            payload = employee._map_employee_to_sirius_format(minimal=False)
 
+            _logger.warning("🧪 EXPORT TEST (Sirius UI format) for '%s'", employee.name)
+            _logger.info("   Payload: %s", payload)
+            
+            ok, data, err = client.send_employee(payload, service_employee_id=employee.service_employee_id or None)
+
+            if not ok:
+                raise UserError(_("Export failed for %s:\n%s") % (employee.name, err or "Unknown error"))
+            
+            _logger.info("   ✅ SUCCESS! Response: %s", data)
+            
+        return True
