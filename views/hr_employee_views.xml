@@ -34,15 +34,19 @@
 
             </xpath>
 
+            <!-- Add access_level to main form, near job_id field -->
+            <xpath expr="//field[@name='job_id']" position="after">
+                <field name="access_level"/>
+            </xpath>
+
             <xpath expr="//notebook" position="inside">
                 <page string="Service Integration" name="service_integration">
                     <group string="Sync Status">
                         <field name="service_synced" readonly="1"/>
                         <field name="service_sync_date" readonly="1"/>
+                        <field name="odoo_employee_id" readonly="1"/>
                         <field name="service_employee_id" readonly="1"/>
-                    </group>
-                    <group string="Access Configuration">
-                        <field name="access_level"/>
+                        <field name="service_employee_guid" readonly="1"/>
                     </group>
                 </page>
             </xpath>

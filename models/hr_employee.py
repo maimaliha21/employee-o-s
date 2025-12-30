@@ -2,7 +2,7 @@
 import logging
 from typing import Any, Dict, Optional
 
-from odoo import fields, models, _
+from odoo import api, fields, models, _
 from odoo.exceptions import UserError
 
 from .employee_service_api import SiriusEmployeeAPIClient
@@ -16,6 +16,13 @@ class HREmployee(models.Model):
     service_synced = fields.Boolean(string="Service Synced", default=False, readonly=True, copy=False)
     service_sync_date = fields.Datetime(string="Service Sync Date", readonly=True, copy=False)
     service_employee_id = fields.Char(string="Service Employee ID", readonly=True, copy=False)
+    service_employee_guid = fields.Char(string="Service Employee GUID", readonly=True, copy=False)
+    service_employee_number = fields.Integer(string="Service Employee Number", readonly=True, copy=False, help="The employee number assigned by Sirius")
+    service_access_level_location_id = fields.Integer(string="Service Access Level Location ID", readonly=True, copy=False)
+    service_access_level_location_guid = fields.Char(string="Service Access Level Location GUID", readonly=True, copy=False)
+    service_seller_location_id = fields.Integer(string="Service Seller Location ID", readonly=True, copy=False)
+    service_seller_location_guid = fields.Char(string="Service Seller Location GUID", readonly=True, copy=False)
+    odoo_employee_id = fields.Integer(string="Odoo Employee ID", readonly=True, copy=False, help="The Odoo employee ID stored for reference when updating")
 
     # optional flags
     is_contractor = fields.Boolean(string="Contractor", default=False)
@@ -23,18 +30,19 @@ class HREmployee(models.Model):
 
     access_level = fields.Selection(
         selection=[
-            ('level_1', 'Level 1'),
-            ('level_2', 'Level 2'),
-            ('level_3', 'Level 3'),
-            ('level_4', 'Level 4'),
-            ('level_5', 'Level 5'),
-            ('level_6', 'Level 6'),
-            ('level_7', 'Level 7'),
-            ('level_8', 'Level 8'),
-            ('level_9', 'Level 9'),
+            ('', 'Not selected'),
+            ('manager', 'Manager'),
+            ('reg_manager', 'Reg Manager'),
+            ('net_manager', 'Net Manager'),
+            ('admin', 'Admin'),
+            ('seller_level_1', 'Seller Level 1'),
+            ('seller_level_2', 'Seller Level 2'),
+            ('cashier', 'Cashier'),
+            ('supervisor', 'Supervisor'),
+            ('dep_manager', 'Dep Manager'),
         ],
         string="Access Level",
-        default='level_1',
+        default='',
     )
 
     def _get_sirius_employee_client(self) -> SiriusEmployeeAPIClient:
@@ -91,20 +99,25 @@ class HREmployee(models.Model):
         # Determine if this is a new employee (create) or update
         is_new_employee = not bool(self.service_employee_id)
 
-        # Number - only include for updates, let Sirius generate for new employees
-        # For new employees, we don't send number field so Sirius can auto-generate it
+        # Number - for updates, use the stored service_employee_number from Sirius
+        # For new employees, let Sirius auto-generate it
         employee_number = None
         if not is_new_employee:
-            # For updates, try to get number from barcode or use ID as fallback
-            if self.barcode:
-                try:
-                    candidate = int(str(self.barcode).strip())
-                    if candidate > 0:
-                        employee_number = candidate
-                except Exception:
-                    pass
-            if not employee_number:
-                employee_number = int(self.id)
+            # For updates, use the stored number from Sirius response
+            if hasattr(self, "service_employee_number") and self.service_employee_number:
+                employee_number = self.service_employee_number
+            else:
+                # Fallback: try to get from barcode or use ID (but this shouldn't happen if we stored it correctly)
+                if self.barcode:
+                    try:
+                        candidate = int(str(self.barcode).strip())
+                        if candidate > 0:
+                            employee_number = candidate
+                    except Exception:
+                        pass
+                if not employee_number:
+                    _logger.warning("⚠️ No stored service_employee_number found for employee %s. Using fallback.", self.name)
+                    employee_number = int(self.id)
 
         # Password - use pin if available, otherwise generate from employee ID
         password = str(int(self.id))
@@ -118,14 +131,23 @@ class HREmployee(models.Model):
         elif self.work_phone:
             phone = str(self.work_phone).strip()
 
-        # Access level - map from access_level field (1-9), not job_id
+        # Access level - map from access_level field to numeric value
         access_level = None
         if self.access_level:
-            # Extract number from 'level_X' format
-            try:
-                access_level = int(self.access_level.split('_')[1])
-            except:
-                access_level = None
+            # Map access level selection to numeric values
+            access_level_mapping = {
+                'manager': 1,
+                'reg_manager': 2,
+                'net_manager': 3,
+                'supervisor': 8,
+                'admin': 4,
+                'seller_level_1': 5,
+                'seller_level_2': 6,
+                'cashier': 7,
+                'supervisor': 8,
+                'dep_manager': 9,
+            }
+            access_level = access_level_mapping.get(self.access_level)
 
         # ID for updates (if already synced)
         sirius_id = None
@@ -135,123 +157,311 @@ class HREmployee(models.Model):
             except:
                 pass
 
+        # Get GUID for updates (if already synced)
+        sirius_guid = ""
+        if hasattr(self, "service_employee_guid") and self.service_employee_guid:
+            sirius_guid = str(self.service_employee_guid).strip()
+
         # Get numbering ID from settings
         numbering_id = self._get_numbering_id()
 
-        # Build payload matching exact structure from correct payload
+        # Build location DTOs with proper structure
+        # For updates, include guid and id if available (from previous response)
+        access_level_location_dto: Dict[str, Any] = {
+            "baskets": [
+                {
+                    "name": "Basket 1",
+                    "positive": True,
+                    "content": [
+                        {
+                            "accessLevel": access_level if access_level else 3,
+                            "dateFrom": None,
+                            "dateTo": None,
+                            "locationCriteriaTypeId": 5,
+                            "subTypeId": None,
+                            "valueId": 2259  # Default value from example payload
+                        }
+                    ]
+                }
+            ]
+        }
+        
+        seller_location_dto: Dict[str, Any] = {
+            "baskets": [
+                {
+                    "name": "Basket 1",
+                    "positive": True,
+                    "content": [
+                        {
+                            "dateFrom": None,
+                            "dateTo": None,
+                            "locationCriteriaTypeId": 4,
+                            "subTypeId": None,
+                            "valueId": 2134  # Default value from example payload
+                        }
+                    ]
+                }
+            ]
+        }
+        
+        # For updates, add guid and id to location DTOs if we have them
+        # Also set action based on whether we have IDs
+        if not is_new_employee:
+            has_access_level_id = hasattr(self, "service_access_level_location_id") and self.service_access_level_location_id
+            has_seller_id = hasattr(self, "service_seller_location_id") and self.service_seller_location_id
+            
+            # Use stored location DTO IDs/GUIDs from previous response
+            if has_access_level_id:
+                access_level_location_dto["id"] = self.service_access_level_location_id
+                access_level_location_dto["action"] = "Update"
+            if hasattr(self, "service_access_level_location_guid") and self.service_access_level_location_guid:
+                access_level_location_dto["guid"] = str(self.service_access_level_location_guid).strip()
+            
+            if has_seller_id:
+                seller_location_dto["id"] = self.service_seller_location_id
+                seller_location_dto["action"] = "Update"
+            if hasattr(self, "service_seller_location_guid") and self.service_seller_location_guid:
+                seller_location_dto["guid"] = str(self.service_seller_location_guid).strip()
+            
+            # If we don't have IDs, use "Default" action (for employees created before location ID tracking)
+            if not has_access_level_id:
+                access_level_location_dto["action"] = "Default"
+            if not has_seller_id:
+                seller_location_dto["action"] = "Default"
+        else:
+            # For new employees, use "Default" action
+            access_level_location_dto["action"] = "Default"
+            seller_location_dto["action"] = "Default"
+
+        # Build base payload
         payload: Dict[str, Any] = {
-            "id": sirius_id,
-            "code": employee_code,
             "firstName": first_name,
             "lastName": last_name,
             "printName": print_name,
-            "password": password,
             "phone": phone,
-            "accessLevel": access_level,
             "additionalNumber": None,
             "beginningDate": None,
-            "creationDate": None,
             "dutyFreeZone": False,
             "endDate": None,
-            "guid": "",
+            "guid": sirius_guid,  # Use stored GUID for updates, empty for new employees
             "isContractor": bool(self.is_contractor) if hasattr(self, "is_contractor") else False,
-            "isDeleted": False,
             "isFrozen": bool(self.is_frozen) if hasattr(self, "is_frozen") else False,
-            "isValidateNumber": True,
             "officeWorker": False,
             "passport": None,
             "remark": None,
-            "updateDate": None,
             "webUserId": None,
             "udf": [],
-            # Required basket structures with action
-            "accessLevelLocationDto": {
-                "action": "Update",
-                "baskets": [
-                    {
-                        "name": "Basket 1",
-                        "positive": True,
-                        "content": [
-                            {
-                                "accessLevel": access_level if access_level else 3,
-                                "dateFrom": None,
-                                "dateTo": None,
-                                "locationCriteriaTypeId": 5,
-                                "subTypeId": None,
-                                "valueId": 2259  # Default value from example payload
-                            }
-                        ]
-                    }
-                ]
-            },
-            "sellerLocationDto": {
-                "action": "Update",
-                "baskets": [
-                    {
-                        "name": "Basket 1",
-                        "positive": True,
-                        "content": [
-                            {
-                                "dateFrom": None,
-                                "dateTo": None,
-                                "locationCriteriaTypeId": 4,
-                                "subTypeId": None,
-                                "valueId": 2134  # Default value from example payload
-                            }
-                        ]
-                    }
-                ]
-            }
+            "accessLevelLocationDto": access_level_location_dto,
+            "sellerLocationDto": seller_location_dto,
         }
 
-        # Handle number and numberingId based on create vs update
-        # API requires: one of `number` or `numberingId` should be not null
+        # Handle create vs update specific fields
         if is_new_employee:
-            # For new employees: use numberingId to auto-generate number, omit number field
+            # For new employees: include fields needed for creation
+            payload["code"] = employee_code
+            payload["accessLevel"] = access_level
+            payload["creationDate"] = None
+            payload["isDeleted"] = False
+            payload["isValidateNumber"] = True
+            payload["password"] = password
+            
+            # Use numberingId to auto-generate number
             if numbering_id:
                 payload["numberingId"] = numbering_id
-            # If numberingId is not configured, we still need to provide something
-            # The API will complain if both are null, so we'll set a default
             else:
                 payload["numberingId"] = 1  # Fallback default
             # Don't include number field - let Sirius generate it
         else:
-            # For updates: include number if available
-            if employee_number:
+            # For updates: follow update API schema (exclude fields not in update schema)
+            # Only include ID if we have a valid one
+            if sirius_id is not None:
+                payload["id"] = sirius_id
+            else:
+                # This should not happen if service_employee_id is set, but log a warning
+                _logger.warning("⚠️ Update requested but service_employee_id could not be converted to integer: %s", self.service_employee_id)
+            
+            # Password: API expects integer, but we'll send as-is if it's not numeric
+            # (API documentation shows integer, but string might also work)
+            try:
+                payload["password"] = int(password) if password else None
+            except (ValueError, TypeError):
+                payload["password"] = password  # Send as string if not numeric
+            
+            # Include number for updates - Sirius requires it
+            if employee_number is not None:
                 payload["number"] = employee_number
-            # For updates, numberingId is typically not needed, but include it if configured
-            if numbering_id:
-                payload["numberingId"] = numbering_id
+            else:
+                _logger.error("❌ CRITICAL: Update requires number field but employee_number is None for employee %s", self.name)
 
         return payload
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        """
+        Override create to store the Odoo employee ID after creation.
+        This ID is extracted from the response and stored for reference.
+        """
+        employees = super().create(vals_list)
+        
+        # Store the Odoo employee ID for each created employee
+        for employee in employees:
+            if employee.id:
+                employee.sudo().write({
+                    'odoo_employee_id': employee.id
+                })
+                _logger.info("💾 Stored Odoo Employee ID: %s for employee '%s'", employee.id, employee.name)
+        
+        return employees
 
     def export_to_service(self):
         for employee in self:
             client = employee._get_sirius_employee_client()
+            
+            # Check if this is a new employee or update
+            is_new = not bool(employee.service_employee_id)
+            
+            if not is_new and not employee.service_employee_id:
+                raise UserError(_("Cannot update employee '%s': Service Employee ID is missing. Please create the employee first.") % employee.name)
+            
             payload = employee._map_employee_to_sirius_format(minimal=False)
 
-            is_new = not bool(employee.service_employee_id)
             _logger.info("🚀 Sending employee '%s' to Sirius via API Gateway...", employee.name)
             if is_new:
                 _logger.info("   📝 New employee - number will be auto-generated by Sirius")
             else:
-                _logger.info("   🔄 Updating existing employee (ID: %s)", employee.service_employee_id)
+                _logger.info("   🔄 Updating existing employee (Service ID: %s)", employee.service_employee_id)
 
             ok, data, err = client.send_employee(payload, service_employee_id=employee.service_employee_id or None)
 
             if not ok:
                 raise UserError(_("Export failed for %s:\n%s") % (employee.name, err or "Unknown error"))
 
-            # try to detect service id
+            # try to detect service id and guid from response
             service_id: Optional[str] = None
-            if isinstance(data, dict):
-                service_id = data.get("id") or data.get("employeeId") or data.get("serviceEmployeeId")
+            service_guid: Optional[str] = None
+            service_number: Optional[int] = None
+            access_level_location_id: Optional[int] = None
+            access_level_location_guid: Optional[str] = None
+            seller_location_id: Optional[int] = None
+            seller_location_guid: Optional[str] = None
+            
+            # Handle nested data structure: response may be {status: "OK", data: {id: 1380, ...}}
+            # or directly {id: 1380, ...}
+            response_data = data
+            if isinstance(data, dict) and "data" in data and isinstance(data.get("data"), dict):
+                response_data = data.get("data")
+            
+            if isinstance(response_data, dict):
+                # Try multiple possible field names for ID
+                service_id = (
+                    response_data.get("id") or 
+                    response_data.get("employeeId") or 
+                    response_data.get("serviceEmployeeId") or
+                    response_data.get("employee_id") or
+                    response_data.get("service_employee_id")
+                )
+                # Try multiple possible field names for GUID
+                service_guid = (
+                    response_data.get("guid") or 
+                    response_data.get("GUID") or
+                    response_data.get("Guid")
+                )
+                
+                # Extract employee number from response
+                service_number = response_data.get("number")
+                if service_number is not None:
+                    try:
+                        service_number = int(service_number)
+                    except (ValueError, TypeError):
+                        service_number = None
+                
+                # Extract location DTO IDs and GUIDs
+                access_level_location = response_data.get("accessLevelLocationDto")
+                if isinstance(access_level_location, dict):
+                    access_level_location_id = access_level_location.get("id")
+                    access_level_location_guid = access_level_location.get("guid")
+                
+                seller_location = response_data.get("sellerLocationDto")
+                if isinstance(seller_location, dict):
+                    seller_location_id = seller_location.get("id")
+                    seller_location_guid = seller_location.get("guid")
+                
+                # If ID is numeric, convert to string
+                if service_id is not None:
+                    try:
+                        service_id = str(int(service_id))
+                    except (ValueError, TypeError):
+                        service_id = str(service_id) if service_id else None
+                
+                # Log what we found
+                if is_new:
+                    if service_id:
+                        _logger.info("   ✅ New employee created with Service ID: %s", service_id)
+                    else:
+                        _logger.warning("   ⚠️ No Service ID found in response for new employee. Response keys: %s", list(response_data.keys()) if response_data else "No data")
+                else:
+                    if service_id:
+                        _logger.info("   ✅ Employee updated. Service ID: %s", service_id)
+                    else:
+                        _logger.info("   ℹ️ Update successful (using existing Service ID: %s)", employee.service_employee_id)
 
-            employee.sudo().write({
+            # Always save the service_employee_id if we got one, or keep existing one for updates
+            update_vals = {
                 "service_synced": True,
                 "service_sync_date": fields.Datetime.now(),
-                "service_employee_id": str(service_id) if service_id else employee.service_employee_id,
-            })
+            }
+            
+            # Save Odoo Employee ID to Code field (barcode) when syncing
+            if employee.odoo_employee_id:
+                update_vals["barcode"] = str(employee.odoo_employee_id)
+                _logger.info("   💾 Saving Odoo Employee ID %s to Code field", employee.odoo_employee_id)
+            elif employee.id:
+                # If odoo_employee_id is not set, use the current employee ID
+                update_vals["barcode"] = str(employee.id)
+                update_vals["odoo_employee_id"] = employee.id
+                _logger.info("   💾 Saving Employee ID %s to Code field and odoo_employee_id", employee.id)
+            
+            # For new employees, we MUST have an ID from the response
+            if is_new:
+                if service_id:
+                    update_vals["service_employee_id"] = service_id
+                else:
+                    _logger.error("   ❌ CRITICAL: New employee created but no Service ID in response!")
+                    _logger.error("   Response data: %s", data)
+                    # Still mark as synced, but log the issue
+            else:
+                # For updates, use new ID if provided, otherwise keep existing
+                if service_id:
+                    update_vals["service_employee_id"] = service_id
+                # If no ID in response but we have existing one, keep it
+                elif employee.service_employee_id:
+                    update_vals["service_employee_id"] = employee.service_employee_id
+            
+            # Save GUID if we got one
+            if service_guid:
+                update_vals["service_employee_guid"] = str(service_guid)
+            elif employee.service_employee_guid:
+                # Keep existing GUID if no new one provided
+                update_vals["service_employee_guid"] = employee.service_employee_guid
+            
+            # Save employee number if we got one
+            if service_number is not None:
+                update_vals["service_employee_number"] = service_number
+            elif hasattr(employee, "service_employee_number") and employee.service_employee_number:
+                # Keep existing number if no new one provided
+                update_vals["service_employee_number"] = employee.service_employee_number
+            
+            # Save location DTO IDs and GUIDs
+            if access_level_location_id:
+                update_vals["service_access_level_location_id"] = access_level_location_id
+            if access_level_location_guid:
+                update_vals["service_access_level_location_guid"] = str(access_level_location_guid)
+            if seller_location_id:
+                update_vals["service_seller_location_id"] = seller_location_id
+            if seller_location_guid:
+                update_vals["service_seller_location_guid"] = str(seller_location_guid)
+
+            employee.sudo().write(update_vals)
 
         return True
 
