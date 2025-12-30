@@ -136,16 +136,17 @@ class HREmployee(models.Model):
         if self.access_level:
             # Map access level selection to numeric values
             access_level_mapping = {
-                'manager': 1,
-                'reg_manager': 2,
-                'net_manager': 3,
-                'supervisor': 8,
-                'admin': 4,
-                'seller_level_1': 5,
-                'seller_level_2': 6,
-                'cashier': 7,
-                'supervisor': 8,
-                'dep_manager': 9,
+                'seller_level_1': 1,
+                'seller_level_2': 2,
+                
+                'cashier': 3,
+               
+                'supervisor': 4,
+                'dep_manager': 5,
+                'manager': 6,
+                'reg_manager': 7,
+                'net_manager': 8,
+                'admin': 9,
             }
             access_level = access_level_mapping.get(self.access_level)
 
