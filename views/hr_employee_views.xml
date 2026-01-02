@@ -42,6 +42,7 @@
             <!-- Add access_level to main form, near job_id field -->
             <xpath expr="//field[@name='job_id']" position="after">
                 <field name="access_level"/>
+                <field name="pin" placeholder="Enter PIN Code"/>
             </xpath>
 
             <xpath expr="//notebook" position="inside">
@@ -52,6 +53,7 @@
                         <field name="odoo_employee_id" readonly="1"/>
                         <field name="service_employee_id" readonly="1"/>
                         <field name="service_employee_guid" readonly="1"/>
+                        <field name="service_employee_number" readonly="1"/>
                     </group>
                 </page>
             </xpath>

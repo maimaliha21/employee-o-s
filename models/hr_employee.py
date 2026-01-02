@@ -17,7 +17,7 @@ class HREmployee(models.Model):
     service_sync_date = fields.Datetime(string="Service Sync Date", readonly=True, copy=False)
     service_employee_id = fields.Char(string="Service Employee ID", readonly=True, copy=False)
     service_employee_guid = fields.Char(string="Service Employee GUID", readonly=True, copy=False)
-    service_employee_number = fields.Integer(string="Service Employee Number", readonly=True, copy=False, help="The employee number assigned by Sirius")
+    service_employee_number = fields.Integer(string="Service Employee Number", readonly=True, copy=False, help="The employee number assigned by Sirius (auto-generated)")
     service_access_level_location_id = fields.Integer(string="Service Access Level Location ID", readonly=True, copy=False)
     service_access_level_location_guid = fields.Char(string="Service Access Level Location GUID", readonly=True, copy=False)
     service_seller_location_id = fields.Integer(string="Service Seller Location ID", readonly=True, copy=False)
@@ -32,6 +32,9 @@ class HREmployee(models.Model):
     # optional flags
     is_contractor = fields.Boolean(string="Contractor", default=False)
     is_frozen = fields.Boolean(string="Frozen", default=False)
+
+    # PIN Code field
+    pin = fields.Char(string="PIN Code", help="Employee PIN Code for authentication")
 
     access_level = fields.Selection(
         selection=[
@@ -49,6 +52,13 @@ class HREmployee(models.Model):
         string="Access Level",
         default='',
     )
+
+    @api.constrains('pin')
+    def _check_pin_required(self):
+        """Validate that PIN Code is filled before saving"""
+        for employee in self:
+            if not employee.pin or not employee.pin.strip():
+                raise UserError(_("PIN Code should be filled. Please enter a PIN Code for the employee."))
 
     def _get_sirius_employee_client(self) -> SiriusEmployeeAPIClient:
         ICP = self.env["ir.config_parameter"].sudo()
@@ -104,7 +114,7 @@ class HREmployee(models.Model):
         # Determine if this is a new employee (create) or update
         is_new_employee = not bool(self.service_employee_id)
 
-        # Number - for updates, use the stored service_employee_number from Sirius
+        # Number - for updates, use the stored service_employee_number from Sirius (auto-generated)
         # For new employees, let Sirius auto-generate it
         employee_number = None
         if not is_new_employee:
@@ -271,7 +281,7 @@ class HREmployee(models.Model):
             payload["isValidateNumber"] = True
             payload["password"] = password
             
-            # Use numberingId to auto-generate number
+            # Use numberingId to auto-generate number (Sirius will generate it automatically)
             if numbering_id:
                 payload["numberingId"] = numbering_id
             else:
