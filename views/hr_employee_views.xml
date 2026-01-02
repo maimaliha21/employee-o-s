@@ -7,6 +7,11 @@
         <field name="inherit_id" ref="hr.view_employee_form"/>
         <field name="arch" type="xml">
 
+            <!-- Hide delete option -->
+            <xpath expr="//form" position="attributes">
+                <attribute name="delete">false</attribute>
+            </xpath>
+
             <xpath expr="//div[@name='button_box']" position="inside">
 
                 <!-- Show when NOT synced -->
@@ -59,9 +64,28 @@
         <field name="model">hr.employee</field>
         <field name="inherit_id" ref="hr.view_employee_tree"/>
         <field name="arch" type="xml">
+            <!-- Hide delete option in list view -->
+            <xpath expr="//list" position="attributes">
+                <attribute name="delete">false</attribute>
+            </xpath>
             <xpath expr="//field[@name='work_phone']" position="after">
                 <field name="service_synced" optional="hide"/>
             </xpath>
+        </field>
+    </record>
+
+    <record id="view_employee_search_export_service" model="ir.ui.view">
+        <field name="name">hr.employee.search.export.service</field>
+        <field name="model">hr.employee</field>
+        <field name="arch" type="xml">
+            <search string="Employees">
+                <field name="name"/>
+                <field name="work_phone"/>
+                <field name="mobile_phone"/>
+                <field name="job_id"/>
+                <field name="department_id"/>
+                <filter string="Archived" name="inactive" domain="[('active', '=', False)]"/>
+            </search>
         </field>
     </record>
 

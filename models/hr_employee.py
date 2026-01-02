@@ -246,7 +246,7 @@ class HREmployee(models.Model):
             "endDate": None,
             "guid": sirius_guid,  # Use stored GUID for updates, empty for new employees
             "isContractor": bool(self.is_contractor) if hasattr(self, "is_contractor") else False,
-            "isFrozen": bool(self.is_frozen) if hasattr(self, "is_frozen") else False,
+            "isFrozen": not bool(self.active) if hasattr(self, "active") else False,
             "officeWorker": False,
             "passport": None,
             "remark": None,
@@ -293,6 +293,9 @@ class HREmployee(models.Model):
                 payload["number"] = employee_number
             else:
                 _logger.error("❌ CRITICAL: Update requires number field but employee_number is None for employee %s", self.name)
+            
+            # Explicitly set isDeleted to False for updates to prevent deletion when archiving
+            payload["isDeleted"] = False
 
         return payload
 
