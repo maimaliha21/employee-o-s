@@ -308,3 +308,74 @@ class SiriusEmployeeAPIClient:
         except Exception as e:
             _logger.error("❌ Exception in send_employee: %s", e, exc_info=True)
             return False, None, str(e)
+
+    def send_card(
+        self,
+        card_payload: Dict[str, Any],
+        service_card_id: Optional[int] = None,
+        service_employee_id: Optional[int] = None,
+    ) -> Tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
+        """
+        Create/Update card for an employee
+        POST /v1/employee/{employee_id}/card
+        PUT  /v1/employee/{employee_id}/card/{card_id}
+        """
+        try:
+            ok_token, token_err = self._ensure_token()
+            if not ok_token:
+                return False, None, token_err or "Failed to authenticate"
+
+            if not service_employee_id:
+                return False, None, "Employee ID is required to create/update card"
+
+            base_url = self.GATEWAY_URL
+            if service_card_id:
+                url = f"{base_url}/v1/employee/{service_employee_id}/card/{service_card_id}"
+                method = "PUT"
+            else:
+                url = f"{base_url}/v1/employee/{service_employee_id}/card"
+                method = "POST"
+
+            headers = self._auth_headers()
+
+            _logger.info("📤 Card export via gateway")
+            _logger.info("   %s %s", method, url)
+            _logger.debug("   Headers: %s", headers)
+            _logger.info("   Payload: %s", json.dumps(card_payload, indent=2, ensure_ascii=False))
+
+            r = self.session.request(method, url, json=card_payload, headers=headers, timeout=30)
+
+            _logger.info("   Response status: %s", r.status_code)
+            _logger.info("   Response text: %s", (r.text or "")[:2000])
+
+            if r.status_code >= 500:
+                _logger.error("❌ SERVER ERROR %s", r.status_code)
+                _logger.error("   Full headers: %s", headers)
+                _logger.error("   Full payload: %s", json.dumps(card_payload, indent=2, ensure_ascii=False))
+                _logger.error("   Full response: %s", r.text)
+                return False, None, f"Server error {r.status_code}: {(r.text or '')[:400]}"
+
+            if r.status_code == 401:
+                _logger.warning("⚠️ Unauthorized, retrying after re-auth...")
+                ok_auth, auth_err = self.authenticate()
+                if ok_auth:
+                    headers = self._auth_headers()
+                    r2 = self.session.request(method, url, json=card_payload, headers=headers, timeout=30)
+                    data2 = r2.json() if r2.text else {}
+                    ok2, err2 = self._is_ok(data2)
+                    if ok2 and r2.status_code in (200, 201):
+                        return True, (data2.get("data") or data2), None
+                    return False, None, err2 or f"HTTP {r2.status_code}: {(r2.text or '')[:400]}"
+                return False, None, auth_err or "Unauthorized (401)"
+
+            data = r.json() if r.text else {}
+            ok, err = self._is_ok(data)
+
+            if ok and r.status_code in (200, 201):
+                return True, (data.get("data") or data), None
+
+            return False, None, err or f"HTTP {r.status_code}: {(r.text or '')[:400]}"
+
+        except Exception as e:
+            _logger.error("❌ Exception in send_card: %s", e, exc_info=True)
+            return False, None, str(e)

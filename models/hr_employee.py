@@ -23,6 +23,11 @@ class HREmployee(models.Model):
     service_seller_location_id = fields.Integer(string="Service Seller Location ID", readonly=True, copy=False)
     service_seller_location_guid = fields.Char(string="Service Seller Location GUID", readonly=True, copy=False)
     odoo_employee_id = fields.Integer(string="Odoo Employee ID", readonly=True, copy=False, help="The Odoo employee ID stored for reference when updating")
+    
+    # Card fields
+    service_card_id = fields.Integer(string="Service Card ID", readonly=True, copy=False)
+    service_card_guid = fields.Char(string="Service Card GUID", readonly=True, copy=False)
+    service_card_number = fields.Char(string="Service Card Number", readonly=True, copy=False, help="The card number from Sirius")
 
     # optional flags
     is_contractor = fields.Boolean(string="Contractor", default=False)
@@ -299,6 +304,30 @@ class HREmployee(models.Model):
 
         return payload
 
+    def _map_barcode_to_card_payload(self) -> Optional[Dict[str, Any]]:
+        """Map Odoo barcode to Sirius card payload"""
+        self.ensure_one()
+        
+        if not self.barcode:
+            return None
+        
+        # Determine if this is a new card or update
+        is_new_card = not bool(self.service_card_id)
+        
+        card_payload: Dict[str, Any] = {
+            "cardNumber": str(self.barcode).strip(),
+            "isDeleted": False,
+        }
+        
+        # For updates, include id and guid if available
+        if not is_new_card:
+            if self.service_card_id:
+                card_payload["id"] = self.service_card_id
+            if self.service_card_guid:
+                card_payload["guid"] = str(self.service_card_guid).strip()
+        
+        return card_payload
+
     @api.model_create_multi
     def create(self, vals_list):
         """
@@ -466,6 +495,55 @@ class HREmployee(models.Model):
                 update_vals["service_seller_location_guid"] = str(seller_location_guid)
 
             employee.sudo().write(update_vals)
+            
+            # Now sync the card if barcode exists
+            if employee.barcode and employee.service_employee_id:
+                try:
+                    card_payload = employee._map_barcode_to_card_payload()
+                    if card_payload:
+                        _logger.info("🃏 Syncing card for employee '%s' with cardNumber: %s", employee.name, card_payload.get("cardNumber"))
+                        
+                        # Get service_employee_id as integer for card API
+                        try:
+                            service_employee_id_int = int(employee.service_employee_id)
+                        except (ValueError, TypeError):
+                            _logger.error("   ❌ Cannot sync card: Invalid service_employee_id: %s", employee.service_employee_id)
+                            continue
+                        
+                        ok_card, data_card, err_card = client.send_card(
+                            card_payload,
+                            service_card_id=employee.service_card_id or None,
+                            service_employee_id=service_employee_id_int
+                        )
+                        
+                        if ok_card:
+                            # Extract card information from response
+                            card_response_data = data_card
+                            if isinstance(data_card, dict) and "data" in data_card and isinstance(data_card.get("data"), dict):
+                                card_response_data = data_card.get("data")
+                            
+                            card_update_vals = {}
+                            
+                            if isinstance(card_response_data, dict):
+                                card_id = card_response_data.get("id")
+                                card_guid = card_response_data.get("guid")
+                                card_number = card_response_data.get("cardNumber")
+                                
+                                if card_id:
+                                    card_update_vals["service_card_id"] = int(card_id) if isinstance(card_id, (int, str)) else None
+                                if card_guid:
+                                    card_update_vals["service_card_guid"] = str(card_guid)
+                                if card_number:
+                                    card_update_vals["service_card_number"] = str(card_number)
+                                
+                                _logger.info("   ✅ Card synced successfully. Card ID: %s, Card Number: %s", card_id, card_number)
+                            
+                            if card_update_vals:
+                                employee.sudo().write(card_update_vals)
+                        else:
+                            _logger.warning("   ⚠️ Card sync failed for employee '%s': %s", employee.name, err_card or "Unknown error")
+                except Exception as e:
+                    _logger.error("   ❌ Exception while syncing card for employee '%s': %s", employee.name, e, exc_info=True)
 
         return True
 
