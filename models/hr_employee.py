@@ -343,18 +343,39 @@ class HREmployee(models.Model):
         """
         Override create to store the Odoo employee ID after creation.
         This ID is extracted from the response and stored for reference.
+        Export will happen on first save (write) instead of create.
         """
         employees = super().create(vals_list)
         
         # Store the Odoo employee ID for each created employee
         for employee in employees:
             if employee.id:
-                employee.sudo().write({
+                employee.sudo().with_context(skip_auto_export=True).write({
                     'odoo_employee_id': employee.id
                 })
                 _logger.info("💾 Stored Odoo Employee ID: %s for employee '%s'", employee.id, employee.name)
         
         return employees
+
+    def write(self, vals):
+        """
+        Override write to automatically export/re-sync to service when saving.
+        - First time save: export (if not synced yet)
+        - Subsequent saves: re-sync (if already synced)
+        """
+        result = super().write(vals)
+        
+        # Auto-export/re-sync on save (skip if called from export_to_service to prevent loops)
+        if not self.env.context.get('skip_auto_export'):
+            for employee in self:
+                try:
+                    # Export on first save, re-sync on subsequent saves
+                    employee.export_to_service()
+                except Exception as e:
+                    _logger.error("❌ Auto-export/re-sync failed for employee '%s': %s", employee.name, e, exc_info=True)
+                    # Don't raise - allow the record to be saved even if export/re-sync fails
+        
+        return result
 
     def export_to_service(self):
         for employee in self:
@@ -504,7 +525,7 @@ class HREmployee(models.Model):
             if seller_location_guid:
                 update_vals["service_seller_location_guid"] = str(seller_location_guid)
 
-            employee.sudo().write(update_vals)
+            employee.sudo().with_context(skip_auto_export=True).write(update_vals)
             
             # Now sync the card if barcode exists
             if employee.barcode and employee.service_employee_id:
@@ -549,7 +570,7 @@ class HREmployee(models.Model):
                                 _logger.info("   ✅ Card synced successfully. Card ID: %s, Card Number: %s", card_id, card_number)
                             
                             if card_update_vals:
-                                employee.sudo().write(card_update_vals)
+                                employee.sudo().with_context(skip_auto_export=True).write(card_update_vals)
                         else:
                             _logger.warning("   ⚠️ Card sync failed for employee '%s': %s", employee.name, err_card or "Unknown error")
                 except Exception as e:
