@@ -30,7 +30,8 @@
                         <field name="odoo_employee_id" readonly="1"/>
                         <field name="service_employee_id" readonly="1"/>
                         <field name="service_employee_guid" readonly="1"/>
-                        <field name="service_employee_number" readonly="1"/>
+                        <field name="allow_manual_employee_number"/>
+                        <field name="service_employee_number" readonly="not allow_manual_employee_number"/>
                     </group>
                 </page>
             </xpath>

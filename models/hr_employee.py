@@ -17,7 +17,8 @@ class HREmployee(models.Model):
     service_sync_date = fields.Datetime(string="Service Sync Date", readonly=True, copy=False)
     service_employee_id = fields.Char(string="Service Employee ID", readonly=True, copy=False)
     service_employee_guid = fields.Char(string="Service Employee GUID", readonly=True, copy=False)
-    service_employee_number = fields.Integer(string="Service Employee Number", readonly=True, copy=False, help="The employee number assigned by Sirius (auto-generated)")
+    allow_manual_employee_number = fields.Boolean(string="Allow Manual Employee Number", default=False, help="Check this to manually set the employee number that will be sent to Sirius")
+    service_employee_number = fields.Integer(string="Service Employee Number", readonly=False, copy=False, help="The employee number assigned by Sirius (auto-generated) or manually set in Odoo. Check 'Allow Manual Employee Number' to edit this field.")
     service_access_level_location_id = fields.Integer(string="Service Access Level Location ID", readonly=True, copy=False)
     service_access_level_location_guid = fields.Char(string="Service Access Level Location GUID", readonly=True, copy=False)
     service_seller_location_id = fields.Integer(string="Service Seller Location ID", readonly=True, copy=False)
@@ -115,12 +116,30 @@ class HREmployee(models.Model):
         is_new_employee = not bool(self.service_employee_id)
 
         # Number - for updates, use the stored service_employee_number from Sirius (auto-generated)
-        # For new employees, let Sirius auto-generate it
+        # For new employees, use manually set service_employee_number if available, otherwise let Sirius auto-generate
         employee_number = None
-        if not is_new_employee:
-            # For updates, use the stored number from Sirius response
-            if hasattr(self, "service_employee_number") and self.service_employee_number:
-                employee_number = self.service_employee_number
+        
+        # Check if user wants to manually set the number (checkbox is checked) and has set a value
+        allow_manual = hasattr(self, "allow_manual_employee_number") and self.allow_manual_employee_number
+        manual_number_value = getattr(self, "service_employee_number", None)
+        has_manual_number = manual_number_value is not None
+        
+        _logger.info("🔢 Number mapping - allow_manual: %s, manual_number_value: %s, is_new: %s", 
+                    allow_manual, manual_number_value, is_new_employee)
+        
+        if allow_manual and has_manual_number:
+            # User checked the box and set a number - use it (even if 0)
+            employee_number = manual_number_value
+            if is_new_employee:
+                _logger.info("📝 Using manually set service_employee_number: %s for new employee %s", employee_number, self.name)
+            else:
+                _logger.info("📝 Using manually set service_employee_number: %s for update of employee %s", employee_number, self.name)
+        elif not is_new_employee:
+            # For updates without manually set number, use stored value from Sirius
+            if has_manual_number:
+                # Use stored value from previous sync
+                employee_number = manual_number_value
+                _logger.info("📝 Using stored service_employee_number: %s for update of employee %s", employee_number, self.name)
             else:
                 # Fallback: try to get from barcode or use ID (but this shouldn't happen if we stored it correctly)
                 if self.barcode:
@@ -286,7 +305,12 @@ class HREmployee(models.Model):
                 payload["numberingId"] = numbering_id
             else:
                 payload["numberingId"] = 1  # Fallback default
-            # Don't include number field - let Sirius generate it
+            
+            # Include number field if manually set in Odoo
+            if employee_number is not None:
+                payload["number"] = employee_number
+                _logger.info("   📝 Sending manually set employee number %s to Sirius", employee_number)
+            # If not set, let Sirius auto-generate it (don't include number field)
         else:
             # For updates: follow update API schema (exclude fields not in update schema)
             # Only include ID if we have a valid one
@@ -304,10 +328,15 @@ class HREmployee(models.Model):
                 payload["password"] = password  # Send as string if not numeric
             
             # Include number for updates - Sirius requires it
+            # Always include if manually set (checkbox checked), or use stored value
             if employee_number is not None:
                 payload["number"] = employee_number
+                _logger.info("   ✅ Including number %s in update payload", employee_number)
             else:
                 _logger.error("❌ CRITICAL: Update requires number field but employee_number is None for employee %s", self.name)
+                _logger.error("   Debug: allow_manual_employee_number=%s, service_employee_number=%s", 
+                            getattr(self, "allow_manual_employee_number", "NOT_SET"),
+                            getattr(self, "service_employee_number", "NOT_SET"))
             
             # Explicitly set isDeleted to False for updates to prevent deletion when archiving
             payload["isDeleted"] = False
@@ -363,14 +392,21 @@ class HREmployee(models.Model):
         - First time save: export (if not synced yet)
         - Subsequent saves: re-sync (if already synced)
         """
+        # Store the manually set service_employee_number from vals before write (if present)
+        # This allows us to preserve it even after the write operation
+        manually_set_in_vals = None
+        if 'service_employee_number' in vals:
+            manually_set_in_vals = vals.get('service_employee_number')
+            _logger.info("📝 User is setting service_employee_number to: %s", manually_set_in_vals)
+        
         result = super().write(vals)
         
         # Auto-export/re-sync on save (skip if called from export_to_service to prevent loops)
         if not self.env.context.get('skip_auto_export'):
             for employee in self:
                 try:
-                    # Export on first save, re-sync on subsequent saves
-                    employee.export_to_service()
+                    # Pass the manually set value through context so export_to_service can use it
+                    employee.with_context(manually_set_employee_number=manually_set_in_vals).export_to_service()
                 except Exception as e:
                     _logger.error("❌ Auto-export/re-sync failed for employee '%s': %s", employee.name, e, exc_info=True)
                     # Don't raise - allow the record to be saved even if export/re-sync fails
@@ -388,12 +424,22 @@ class HREmployee(models.Model):
                 raise UserError(_("Cannot update employee '%s': Service Employee ID is missing. Please create the employee first.") % employee.name)
             
             payload = employee._map_employee_to_sirius_format(minimal=False)
-
+            
+            # Log the payload number field for debugging
+            payload_number = payload.get("number")
             _logger.info("🚀 Sending employee '%s' to Sirius via API Gateway...", employee.name)
+            _logger.info("   🔢 Payload includes number field: %s", payload_number)
             if is_new:
-                _logger.info("   📝 New employee - number will be auto-generated by Sirius")
+                if payload_number:
+                    _logger.info("   📝 New employee - sending manually set number: %s", payload_number)
+                else:
+                    _logger.info("   📝 New employee - number will be auto-generated by Sirius")
             else:
                 _logger.info("   🔄 Updating existing employee (Service ID: %s)", employee.service_employee_id)
+                if payload_number:
+                    _logger.info("   📝 Update includes number: %s", payload_number)
+                else:
+                    _logger.warning("   ⚠️ Update payload does NOT include number field!")
 
             ok, data, err = client.send_employee(payload, service_employee_id=employee.service_employee_id or None)
 
@@ -508,11 +554,31 @@ class HREmployee(models.Model):
                 # Keep existing GUID if no new one provided
                 update_vals["service_employee_guid"] = employee.service_employee_guid
             
-            # Save employee number if we got one
-            if service_number is not None:
+            # Get manually set number from context (passed from write method) or from employee
+            manually_set_number = self.env.context.get('manually_set_employee_number')
+            if manually_set_number is None:
+                manually_set_number = employee.service_employee_number if hasattr(employee, "service_employee_number") and employee.service_employee_number else None
+            
+            # Check if checkbox is checked (user wants to manually control the number)
+            allow_manual = hasattr(employee, "allow_manual_employee_number") and employee.allow_manual_employee_number
+            
+            # Save employee number: preserve manually set value if checkbox is checked, otherwise use Sirius response
+            _logger.info("   🔢 Employee number logic - allow_manual: %s, manually_set: %s, response: %s", 
+                        allow_manual, manually_set_number, service_number)
+            
+            # If checkbox is checked and user manually set a number, always preserve it and ignore what Sirius returns
+            if allow_manual and manually_set_number is not None:
+                # User checked box and set a number - always keep it, don't update with Sirius response
+                _logger.info("   ✅ Preserving manually set employee number %s from Odoo (checkbox checked, ignoring Sirius response: %s)", 
+                            manually_set_number, service_number)
+                # Don't add to update_vals - this preserves the user's manually set value
+            elif service_number is not None:
+                # Checkbox not checked or no manual number - use Sirius's value (auto-generated or from response)
                 update_vals["service_employee_number"] = service_number
+                _logger.info("   📝 Using Sirius employee number: %s (checkbox=%s, manual=%s)", 
+                           service_number, allow_manual, manually_set_number)
             elif hasattr(employee, "service_employee_number") and employee.service_employee_number:
-                # Keep existing number if no new one provided
+                # Keep existing number if no new one provided and no response
                 update_vals["service_employee_number"] = employee.service_employee_number
             
             # Save location DTO IDs and GUIDs
